@@ -13,7 +13,7 @@ Claude-қа арналған скилл + движок: сөйлеп тұрға�
 3. Жаңа чат → видеоны тірке → мына промптты жаз:
 
 ```
-Мына видеоны github.com/burundai94-alt/almatpro-telefon нұсқаулығы бойынша монтажда.
+Мына видеоны github.com/almat-pro/almatpro-telefon нұсқаулығы бойынша монтажда.
 Репозиторийді сканерле, SKILL.md-ні оқы да, бәрін соның бойынша жаса.
 ```
 
@@ -33,7 +33,7 @@ Montserrat шрифті (SIL OFL 1.1). Эмодзи — Google Noto Emoji 3D (SI
 ## Компьютерден
 
 ```bash
-git clone https://github.com/burundai94-alt/almatpro-telefon && cd almatpro-telefon
+git clone https://github.com/almat-pro/almatpro-telefon && cd almatpro-telefon
 python3 tm.py setup
 python3 tm.py prep video.mp4 ~/reel && python3 tm.py transcribe ~/reel --lang kk
 python3 tm.py cut ~/reel && python3 tm.py plan ~/reel

@@ -13,7 +13,7 @@ Claude қолданбасында (телефон, iPad, компьютер) б�
 Әр монтаждың басында движокты GitHub-тан ал (рядом жатқан көшірме ескі болуы мүмкін):
 
 ```bash
-REPO=https://github.com/burundai94-alt/almatpro-telefon
+REPO=https://github.com/almat-pro/almatpro-telefon
 if git clone -q --depth 1 "$REPO" ~/almatpro-telefon 2>/dev/null || git -C ~/almatpro-telefon pull -q --ff-only; then TM=~/almatpro-telefon
 elif [ -f "<осы SKILL.md папкасы>/tm.py" ]; then TM="<осы SKILL.md папкасы>"
 fi
