@@ -214,6 +214,24 @@ def is_video(path):
 def fetch(url, W):
     """Google Drive / тура сілтеме → W/input.mp4 (gdown болмаса — тура жүктеу)"""
     out = f'{W}/input.mp4'
+    fm = re.search(r'/folders/([\w-]{20,})', url)
+    if fm:                                             # папка сілтемесі → ішіндегі видеоны табамыз
+        try:
+            try:
+                import gdown
+            except ImportError:
+                subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'gdown'], capture_output=True)
+                import gdown
+            files = gdown.download_folder(id=fm.group(1), output=f'{W}/_folder', quiet=True, skip_download=True) or []
+        except Exception:
+            files = []
+        vids = [f for f in files if os.path.splitext(f.path)[1].lower() in ('.mp4', '.mov', '.m4v', '.mkv', '.webm')]
+        if not vids:
+            sys.exit(DRIVE_HELP + '\n (Папкада видео табылмады не папка жабық. Видеоның өз сілтемесін жіберуін сұра.)')
+        if len(vids) > 1:
+            print('Папкада бірнеше видео:', ', '.join(os.path.basename(v.path) for v in vids),
+                  '— біріншісі алынды. Басқасы керек болса, пайдаланушыдан сол видеоның сілтемесін сұра.')
+        url = f'https://drive.google.com/file/d/{vids[0].id}/view'
     m = re.search(r'(?:/d/|id=|/file/d/)([\w-]{20,})', url)
     if ('drive.google' in url or 'docs.google' in url) and m:
         fid = m.group(1)
@@ -374,8 +392,10 @@ def auto_drop(words):
         for j in range(i + 1, min(i + 14, len(words) - 1)):
             if words[j]['w'].startswith('-') or words[i]['w'].endswith('-'):
                 continue                                   # қайт-қайт, тез-тез — қайталау емес
-            if n[i] and len(n[i]) >= 2 and n[i] == n[j] and (j + 1 < len(words) and i + 1 < len(words)) and (
-                    n[i + 1] == n[j + 1] or j == i + 1):
+            near = j - i <= 3                              # «мен бүгін… мен бүгін айтам» — жақын қайталау
+            g3 = j + 2 < len(words) and n[i + 1:i + 3] == n[j + 1:j + 3] and all(n[i:i + 3])
+            g2 = j + 1 < len(words) and n[i + 1] == n[j + 1]
+            if n[i] and len(n[i]) >= 2 and n[i] == n[j] and (g3 or (near and (g2 or j == i + 1))):
                 for k in range(i, j):
                     if k not in drop:
                         drop.add(k); why[k] = 'дубль'
