@@ -9,6 +9,7 @@ usage: python3 tm.py <команда> ...
   setup                                  тәуелділіктер, шрифттер, SFX
   prep VIDEO|URL W                           1080×1920, 30 fps → W/src.mp4, W/a16.wav
   transcribe W [--lang kk] [--prompt ..] [--model large-v3]   → W/words_src.json
+  align W --text мәтін.txt               whisper жоқ болса: дайын мәтінді уақытқа тарату
   cut W [--drop 4.1-5.3 ...] [--keep 7.2 ...] [--speed 1.0]    → W/segs.json, W/words.json
   verify W                               нарезканы қайта тыңдап, қалған қателерді табу
   plan W                                 → W/plan.json (фразалар, акцент, эмодзи)
@@ -21,8 +22,9 @@ import json, os, re, shutil, subprocess, sys, math, wave, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, 'assets')
-FONTS = os.path.join(ASSETS, 'fonts')
-EMOJI = os.path.join(ASSETS, 'emoji')
+FONTS = os.path.join(HERE, 'fonts')               # репода бар (интернетсіз де жұмыс істейді)
+EMOJI_PACK = os.path.join(HERE, 'emoji')          # 99 жиі эмодзи, 3D Noto
+EMOJI = os.path.join(ASSETS, 'emoji')             # қалғаны керек кезде жүктеледі
 SFX = os.path.join(HERE, 'sfx')
 W_, H_, FPS = 1080, 1920, 30
 
@@ -119,24 +121,44 @@ def opt(args, name, default=None, many=False):
 
 # ═════════ setup ═════════
 def cmd_setup(args):
-    need = []
-    for mod, pkg in [('faster_whisper', 'faster-whisper'), ('cv2', 'opencv-python-headless<5'),
-                     ('PIL', 'pillow'), ('numpy', 'numpy')]:
+    """интернет жабық болса да істейді: жоқ нәрсені ғана айтады"""
+    for mod, pkg in [('numpy', 'numpy'), ('PIL', 'pillow'), ('cv2', 'opencv-python-headless<5'),
+                     ('faster_whisper', 'faster-whisper')]:
         try:
-            __import__(mod)
+            __import__(mod); continue
         except ImportError:
-            need.append(pkg)
+            pass
+        r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', pkg], capture_output=True)
+        if r.returncode:
+            print(f'⚠ {pkg} орнатылмады (интернет жабық?)')
     if not shutil.which('ffmpeg'):
-        need.append('imageio-ffmpeg')
-    if need:
-        sh(sys.executable, '-m', 'pip', 'install', '-q', *need)
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'imageio-ffmpeg'], capture_output=True)
     os.makedirs(FONTS, exist_ok=True)
     for name, url in FONT_URLS.items():
         p = os.path.join(FONTS, name)
         if not os.path.exists(p):
-            download(url, p)
+            try:
+                download(url, p)
+            except Exception:
+                print('⚠ шрифт жүктелмеді:', name)
     make_sfx()
-    print('setup ok · ffmpeg:', ffmpeg_bin())
+    have = {}
+    for mod in ('numpy', 'PIL', 'cv2', 'faster_whisper'):
+        try:
+            __import__(mod); have[mod] = True
+        except ImportError:
+            have[mod] = False
+    print('setup · ffmpeg:', 'бар' if (shutil.which('ffmpeg') or have_ffmpeg()) else 'ЖОҚ',
+          '· ', ' '.join(f"{k}:{'✓' if v else '✗'}" for k, v in have.items()))
+    if not have['faster_whisper']:
+        print('→ whisper жоқ: пайдаланушыдан видеоның мәтінін сұра да, `align W --text мәтін.txt` қолдан')
+
+
+def have_ffmpeg():
+    try:
+        ffmpeg_bin(); return True
+    except SystemExit:
+        return False
 
 
 def make_sfx():
@@ -236,6 +258,53 @@ def print_words(words):
         if len(line) >= 10 or i == len(words) - 1:
             print(f'[{t0:6.2f}] #{i - len(line) + 1:<4} ' + ' '.join(line))
             line, t0 = [], None
+
+
+# ═════════ align (whisper жоқ кезде) ═════════
+def cmd_align(args):
+    """пайдаланушының мәтінін дыбыс энергиясы бойынша уақытқа таратады → words_src.json"""
+    import numpy as np
+    W = args[0]
+    tf = opt(args, '--text')
+    text = open(tf, encoding='utf-8').read() if tf and os.path.exists(tf) else (tf or '')
+    words = text.split()
+    if not words:
+        sys.exit('мәтін бос: --text файл.txt немесе --text "мәтін"')
+    x = read_wav16(f'{W}/a16.wav')
+    hop = 160
+    n = len(x) // hop
+    db = 20 * np.log10(np.sqrt((x[:n * hop].reshape(n, hop) ** 2).mean(1) + 1e-12))
+    thr = max(np.percentile(db, 10) + 8, np.percentile(db, 97) - 32)
+    v = db > thr
+    ivs, k = [], 0                                   # сөйлеу аралықтары (10 мс)
+    while k < n:
+        if v[k]:
+            j = k
+            while j < n and (v[j] or (j + 15 < n and v[j:j + 15].any())):
+                j += 1
+            if j - k >= 8:
+                ivs.append([k / 100, j / 100])
+            k = j
+        else:
+            k += 1
+    if not ivs:
+        sys.exit('дыбыс табылмады')
+    total = sum(e - s for s, e in ivs)
+    w8 = [len(norm(w)) + 2 for w in words]
+    per = total / sum(w8)
+    out, ii, t = [], 0, ivs[0][0]
+    for w, q in zip(words, w8):
+        d = q * per
+        if ivs[ii][1] - t < d * 0.6 and ii + 1 < len(ivs):   # сөз аралыққа сыймаса — келесі аралыққа
+            ii += 1; t = ivs[ii][0]
+        e = min(t + d, ivs[ii][1]) if ii + 1 < len(ivs) else t + d
+        out.append({'w': w, 's': round(t, 3), 'e': round(max(e, t + 0.08), 3), 'p': 1.0})
+        t = e
+    jsave(out, f'{W}/words_src.json')
+    if not os.path.exists(f'{W}/meta.json'):
+        jsave({'lang': opt(args, '--lang', 'kk')}, f'{W}/meta.json')
+    print(f'{len(out)} сөз {len(ivs)} сөйлеу аралығына таратылды → words_src.json (уақыты шамамен)')
+    print_words(out)
 
 
 # ═════════ cut ═════════
@@ -536,17 +605,31 @@ def caption_parts(kw, p):
 def emoji_img(e):
     from PIL import Image
     code = '_'.join(f'{ord(c):x}' for c in e if ord(c) != 0xFE0F)
-    os.makedirs(EMOJI, exist_ok=True)
-    p = os.path.join(EMOJI, f'{code}.png')
+    p = os.path.join(EMOJI_PACK, f'{code}.png')
+    if not os.path.exists(p):
+        os.makedirs(EMOJI, exist_ok=True)
+        p = os.path.join(EMOJI, f'{code}.png')
     if not os.path.exists(p):
         for kind in ('3D', '2D'):
             try:
                 download(EMOJI_URL.format(kind=kind, code=code), p); break
             except Exception:
                 pass
-    if not os.path.exists(p):
-        print('эмодзи табылмады:', e); return None
-    return Image.open(p).convert('RGBA').resize((EMOJI_PX, EMOJI_PX), Image.LANCZOS)
+    if os.path.exists(p):
+        return Image.open(p).convert('RGBA').resize((EMOJI_PX, EMOJI_PX), Image.LANCZOS)
+    for f in ('/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf', '/usr/share/fonts/noto/NotoColorEmoji.ttf',
+              '/System/Library/Fonts/Apple Color Emoji.ttc'):     # жүйелік эмодзи шрифті
+        if os.path.exists(f):
+            try:
+                from PIL import ImageFont, ImageDraw
+                fn = ImageFont.truetype(f, 109 if 'Noto' in f else 160)
+                im = Image.new('RGBA', (220, 220), (0, 0, 0, 0))
+                ImageDraw.Draw(im).text((110, 110), e, font=fn, embedded_color=True, anchor='mm')
+                return im.crop(im.getbbox()).resize((EMOJI_PX, EMOJI_PX), Image.LANCZOS)
+            except Exception:
+                pass
+    print('эмодзи табылмады:', e, '— emoji/list.txt ішінен таңда')
+    return None
 
 
 def to_np(img):
@@ -881,7 +964,7 @@ def cmd_sheet(args):
     print('лист →', out)
 
 
-CMDS = {'setup': cmd_setup, 'prep': cmd_prep, 'transcribe': cmd_transcribe, 'cut': cmd_cut, 'verify': cmd_verify,
+CMDS = {'setup': cmd_setup, 'align': cmd_align, 'prep': cmd_prep, 'transcribe': cmd_transcribe, 'cut': cmd_cut, 'verify': cmd_verify,
         'plan': cmd_plan, 'show': cmd_show, 'render': cmd_render, 'sheet': cmd_sheet}
 
 if __name__ == '__main__':

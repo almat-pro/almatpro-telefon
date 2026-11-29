@@ -26,9 +26,11 @@ Claude-қа арналған скилл + движок: сөйлеп тұрға�
 - `SKILL.md` — Claude-қа нұсқаулық
 - `tm.py` — движок: setup · prep · transcribe · cut · verify · plan · show · render · sheet
 - `sfx/` — дыбыс эффектілері (движок өзі генерациялайды, лицензиясыз)
+- `fonts/` — Montserrat (SIL OFL 1.1, `fonts/OFL.txt`)
+- `emoji/` — 99 жиі эмодзи, Google Noto Emoji 3D (SIL OFL 1.1), тізімі `emoji/list.txt`
 
 `python3 tm.py setup` жүктейді: faster-whisper (сөзді тану), OpenCV (бетті табу), Pillow,
-Montserrat шрифті (SIL OFL 1.1). Эмодзи — Google Noto Emoji 3D (SIL OFL 1.1), керек кезде жүктеледі.
+Интернет жабық болса да жұмыс істейді: шрифт, эмодзи, дыбыс репода, ал сөзді тану орнына видеоның дайын мәтіні қолданылады.
 
 ## Компьютерден
 
