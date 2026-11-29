@@ -876,6 +876,14 @@ def cmd_render(args):
     enc.wait()
     if enc.returncode:
         sys.exit('рендер қатесі')
+    mb = os.path.getsize(out) / 1048576
+    if mb > 90:                                        # GitHub 100 МБ-тан асқанды қабылдамайды
+        tmp = out + '.small.mp4'
+        kbps = int(85 * 8192 / max(1.0, dur)) - 200
+        ff('-i', out, '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', f'{kbps}k', '-maxrate', f'{kbps}k',
+           '-bufsize', f'{2 * kbps}k', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', tmp)
+        os.replace(tmp, out)
+        print(f'{mb:.0f} МБ → {os.path.getsize(out) / 1048576:.0f} МБ (GitHub үшін қысылды)')
     print('ДАЙЫН →', out)
 
 
