@@ -7,12 +7,13 @@
 
 usage: python3 tm.py <команда> ...
   setup                                  тәуелділіктер, шрифттер, SFX
-  prep VIDEO W                           1080×1920, 30 fps → W/src.mp4, W/a16.wav
+  prep VIDEO|URL W                           1080×1920, 30 fps → W/src.mp4, W/a16.wav
   transcribe W [--lang kk] [--prompt ..] [--model large-v3]   → W/words_src.json
   cut W [--drop 4.1-5.3 ...] [--keep 7.2 ...] [--speed 1.0]    → W/segs.json, W/words.json
   verify W                               нарезканы қайта тыңдап, қалған қателерді табу
   plan W                                 → W/plan.json (фразалар, акцент, эмодзи)
   show W                                 фразаларды уақытымен шығару
+  render W --preview                     эскиз: 6 кадр → W/эскиз.jpg (рендерден бұрын)
   render W [--out FILE]                  → дайын mp4
   sheet W --file FILE                    контакт-лист (8 кадр) → FILE_sheet.jpg
 """
@@ -171,9 +172,29 @@ def make_sfx():
 
 
 # ═════════ prep ═════════
+def fetch(url, W):
+    """Google Drive / тура сілтеме → W/input.mp4"""
+    out = f'{W}/input.mp4'
+    m = re.search(r'(?:/d/|id=)([\w-]{20,})', url)
+    if 'drive.google' in url and m:
+        try:
+            import gdown
+        except ImportError:
+            sh(sys.executable, '-m', 'pip', 'install', '-q', 'gdown'); import gdown
+        r = gdown.download(id=m.group(1), output=out, quiet=True)
+        if not r or not os.path.exists(out) or os.path.getsize(out) < 100_000:
+            sys.exit('Drive видеосы ашылмады: файлда «Все, у кого есть ссылка» қосулы ма?')
+    else:
+        download(url, out)
+    print('жүктелді:', os.path.getsize(out) // 1048576, 'МБ')
+    return out
+
+
 def cmd_prep(args):
     src, W = args[0], args[1]
     os.makedirs(W, exist_ok=True)
+    if src.startswith('http'):
+        src = fetch(src, W)
     vf = (f'scale={W_}:{H_}:force_original_aspect_ratio=increase,crop={W_}:{H_},fps={FPS},setsar=1')
     ff('-i', src, '-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-pix_fmt', 'yuv420p',
        '-c:a', 'aac', '-b:a', '256k', '-ar', '48000', f'{W}/src.mp4')
@@ -713,6 +734,109 @@ def cmd_render(args):
             zi = (zi + 1) % len(zl)
         seg_z.append(zl[zi])
 
+    preview = '--preview' in args
+    if preview:                                        # эскиз: 6 кадр, дыбыссыз, рендерсіз
+        picks = [c for c in caps if c['emoji'] is not None] or caps
+        step = max(1, len(picks) // 6)
+        times = ([1.0] if hook else []) + [min(c['t0'] + 0.45, c['t1'] - 0.05) for c in picks[::step]][:6 - bool(hook)]
+        times = sorted(times)
+        times = [t for i, t in enumerate(times) if i == 0 or t - times[i - 1] > 1.5]
+        targets = {int(t * FPS) for t in times}
+        shots = []
+    else:
+        _render_audio_and_open(W, segs, plan, caps, hook, out)
+
+    cap = cv2.VideoCapture(f'{W}/src.mp4')
+    cur_idx, cur = -1, None
+    nframes = int(round(dur * FPS)) if not preview else max(targets) + 1
+    si = 0
+    S = segs['segs']
+    enc = None if preview else _ENC[0]
+    for n in range(nframes):
+        t = n / FPS
+        while si + 1 < len(S) and t >= S[si + 1]['o'] - 1e-6:
+            si += 1
+        s = S[si]
+        st = s['s'] + (t - s['o']) * sp
+        want = int(round(st * FPS))
+        if want < cur_idx:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, want); cur_idx = want - 1
+        while cur_idx < want:
+            if want - cur_idx > 1:
+                cap.grab(); cur_idx += 1; continue
+            ok, fr = cap.read()
+            cur_idx += 1
+            if ok:
+                cur = fr
+        if preview and n not in targets:
+            continue
+        frame = compose(t, si, s, sp, seg_z, face, cur, brolls, hook, caps)
+        if preview:
+            shots.append((t, frame)); continue
+        enc.stdin.write(frame.tobytes())
+        if n % (FPS * 5) == 0:
+            print(f'  {t:5.1f}/{dur:.1f}с', flush=True)
+    cap.release()
+    if preview:
+        tiles = []
+        for t, fr in shots:
+            sm = cv2.resize(fr, (360, 640), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(sm, (0, 0), (360, 640), (40, 40, 40), 2)
+            cv2.putText(sm, f'{t:.1f}s', (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+            tiles.append(sm)
+        sheet = np.hstack(tiles)
+        p = f'{W}/эскиз.jpg'
+        cv2.imwrite(p, sheet, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        print('ЭСКИЗ →', p, '— пайдаланушыға жібер, түзетулерін сұра, сосын render')
+        return
+    enc.stdin.close()
+    enc.wait()
+    if enc.returncode:
+        sys.exit('рендер қатесі')
+    print('ДАЙЫН →', out)
+
+
+_ENC = [None]
+
+
+def compose(t, si, s, sp, seg_z, face, cur, brolls, hook, caps):
+    import cv2, numpy as np
+    seg_len = (s['e'] - s['s']) / sp
+    u = min(1.0, (t - s['o']) / max(0.1, seg_len))
+    z = seg_z[si] * (1 + 0.05 * u)
+    br = next((b for b in brolls if b.t0 <= t < b.t1), None)
+    if br:
+        frame = br.frame(t)
+    else:
+        frame = cv2.warpAffine(cur, cam_matrix(z, face), (W_, H_), flags=cv2.INTER_LINEAR,
+                               borderMode=cv2.BORDER_REPLICATE)
+    frame = np.ascontiguousarray(frame)
+    if hook and t < hook['t1']:
+        op = min(1.0, t / 0.15, (hook['t1'] - t) / 0.2)
+        for it in hook['items']:
+            blend(frame, it['rgb'], it['a'], it['x'], it['y'], op)
+    for c in caps:
+        if c['t0'] <= t < c['t1']:
+            age = t - c['t0']
+            op = min(1.0, age / 0.08, (c['t1'] - t) / 0.08)
+            for it in c['items']:
+                if it['big'] and age < 0.22:
+                    sc = ease_pop(age / 0.22)
+                    r, a = scaled(it['rgb'], it['a'], sc)
+                    h0, w0 = it['a'].shape[:2]
+                    blend(frame, r, a, it['x'] + (w0 - a.shape[1]) // 2, it['y'] + (h0 - a.shape[0]) // 2, op)
+                else:
+                    blend(frame, it['rgb'], it['a'], it['x'], it['y'], op)
+            if c['emoji'] is not None:
+                sc = ease_pop(min(1.0, age / 0.28))
+                bob = int(6 * math.sin(age * 5))
+                r, a = scaled(c['emoji'][0], c['emoji'][1], sc)
+                off = (EMOJI_PX - a.shape[1]) // 2
+                blend(frame, r, a, c['ex'] + off, c['ey'] + off + bob, op)
+    return frame
+
+
+def _render_audio_and_open(W, segs, plan, caps, hook, out):
     # дыбыс
     voice = f'{W}/voice.wav'
     build_voice(W, segs, voice)
@@ -738,74 +862,11 @@ def cmd_render(args):
               f'loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[m]')
     ff(*inputs, '-filter_complex', ';'.join(fl), '-map', '[m]', '-c:a', 'aac', '-b:a', '192k', mix)
 
-    # видео
     FF_ = FF or ffmpeg_bin()
-    enc = subprocess.Popen([FF_, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
-                            '-s', f'{W_}x{H_}', '-r', str(FPS), '-i', '-', '-i', mix, '-map', '0:v', '-map', '1:a',
-                            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19', '-pix_fmt', 'yuv420p',
-                            '-c:a', 'copy', '-shortest', '-movflags', '+faststart', out], stdin=subprocess.PIPE)
-    cap = cv2.VideoCapture(f'{W}/src.mp4')
-    cur_idx, cur = -1, None
-    nframes = int(round(dur * FPS))
-    si = 0
-    S = segs['segs']
-    for n in range(nframes):
-        t = n / FPS
-        while si + 1 < len(S) and t >= S[si + 1]['o'] - 1e-6:
-            si += 1
-        s = S[si]
-        st = s['s'] + (t - s['o']) * sp
-        want = int(round(st * FPS))
-        if want < cur_idx:                               # артқа секіру (болмауы керек)
-            cap.set(cv2.CAP_PROP_POS_FRAMES, want); cur_idx = want - 1
-        while cur_idx < want:
-            if want - cur_idx > 1:
-                cap.grab(); cur_idx += 1; continue
-            ok, fr = cap.read()
-            cur_idx += 1
-            if ok:
-                cur = fr
-        seg_len = (s['e'] - s['s']) / sp
-        u = min(1.0, (t - s['o']) / max(0.1, seg_len))
-        z = seg_z[si] * (1 + 0.05 * u)
-        br = next((b for b in brolls if b.t0 <= t < b.t1), None)
-        if br:
-            frame = br.frame(t)
-        else:
-            frame = cv2.warpAffine(cur, cam_matrix(z, face), (W_, H_), flags=cv2.INTER_LINEAR,
-                                   borderMode=cv2.BORDER_REPLICATE)
-        frame = np.ascontiguousarray(frame)
-        if hook and t < hook['t1']:
-            op = min(1.0, t / 0.15, (hook['t1'] - t) / 0.2)
-            for it in hook['items']:
-                blend(frame, it['rgb'], it['a'], it['x'], it['y'], op)
-        for c in caps:
-            if c['t0'] <= t < c['t1']:
-                age = t - c['t0']
-                op = min(1.0, age / 0.08, (c['t1'] - t) / 0.08)
-                for it in c['items']:
-                    if it['big'] and age < 0.22:
-                        sc = ease_pop(age / 0.22)
-                        r, a = scaled(it['rgb'], it['a'], sc)
-                        h0, w0 = it['a'].shape[:2]
-                        blend(frame, r, a, it['x'] + (w0 - a.shape[1]) // 2, it['y'] + (h0 - a.shape[0]) // 2, op)
-                    else:
-                        blend(frame, it['rgb'], it['a'], it['x'], it['y'], op)
-                if c['emoji'] is not None:
-                    sc = ease_pop(min(1.0, age / 0.28))
-                    bob = int(6 * math.sin(age * 5))
-                    r, a = scaled(c['emoji'][0], c['emoji'][1], sc)
-                    off = (EMOJI_PX - a.shape[1]) // 2
-                    blend(frame, r, a, c['ex'] + off, c['ey'] + off + bob, op)
-        enc.stdin.write(frame.tobytes())
-        if n % (FPS * 5) == 0:
-            print(f'  {t:5.1f}/{dur:.1f}с', flush=True)
-    enc.stdin.close()
-    enc.wait()
-    cap.release()
-    if enc.returncode:
-        sys.exit('рендер қатесі')
-    print('ДАЙЫН →', out)
+    _ENC[0] = subprocess.Popen([FF_, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
+                                '-s', f'{W_}x{H_}', '-r', str(FPS), '-i', '-', '-i', mix, '-map', '0:v', '-map', '1:a',
+                                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19', '-pix_fmt', 'yuv420p',
+                                '-c:a', 'copy', '-shortest', '-movflags', '+faststart', out], stdin=subprocess.PIPE)
 
 
 # ═════════ sheet ═════════
