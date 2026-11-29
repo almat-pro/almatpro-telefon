@@ -194,21 +194,63 @@ def make_sfx():
 
 
 # ═════════ prep ═════════
+DRIVE_HELP = (
+    'Google Drive видеосы жүктелмеді. Пайдаланушыға қарапайым тілмен айт:\n'
+    ' 1) Drive-та видеоның үш нүктесі → «Настроить доступ» → «Все, у кого есть ссылка» → сілтемені қайта жібер;\n'
+    ' 2) әлде бұл сессияда интернет жабық: чатта — Настройки → Возможности → интернетке рұқсат (барлық домендер\n'
+    '    не drive.google.com, drive.usercontent.google.com қос), сосын ЖАҢА чат; Code-та — среда желісі «Полный»;\n'
+    ' 3) не видеоны чатқа тікелей тіркесін (жеңілірек болса).')
+
+
+def is_video(path):
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(64)
+    except OSError:
+        return False
+    return os.path.getsize(path) > 50_000 and not head.lstrip().lower().startswith((b'<!doctype', b'<html'))
+
+
 def fetch(url, W):
-    """Google Drive / тура сілтеме → W/input.mp4"""
+    """Google Drive / тура сілтеме → W/input.mp4 (gdown болмаса — тура жүктеу)"""
     out = f'{W}/input.mp4'
-    m = re.search(r'(?:/d/|id=)([\w-]{20,})', url)
-    if 'drive.google' in url and m:
+    m = re.search(r'(?:/d/|id=|/file/d/)([\w-]{20,})', url)
+    if ('drive.google' in url or 'docs.google' in url) and m:
+        fid = m.group(1)
+        ok = False
         try:
-            import gdown
-        except ImportError:
-            sh(sys.executable, '-m', 'pip', 'install', '-q', 'gdown'); import gdown
-        r = gdown.download(id=m.group(1), output=out, quiet=True)
-        if not r or not os.path.exists(out) or os.path.getsize(out) < 100_000:
-            sys.exit('Drive видеосы ашылмады: файлда «Все, у кого есть ссылка» қосулы ма?')
+            try:
+                import gdown
+            except ImportError:
+                subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'gdown'], capture_output=True)
+                import gdown
+            ok = bool(gdown.download(id=fid, output=out, quiet=True)) and is_video(out)
+        except Exception:
+            ok = False
+        if not ok:                                     # gdown жоқ/істемесе — тура сілтеме (үлкен файлдарға confirm=t)
+            for u in (f'https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t',
+                      f'https://drive.google.com/uc?export=download&id={fid}&confirm=t'):
+                if shutil.which('curl'):
+                    subprocess.run(['curl', '-sfL', '--max-time', '600', '-o', out, u], capture_output=True)
+                else:
+                    try:
+                        urllib.request.urlretrieve(u, out)
+                    except Exception:
+                        pass
+                if is_video(out):
+                    ok = True; break
+        if not ok:
+            if os.path.exists(out):
+                os.remove(out)
+            sys.exit(DRIVE_HELP)
     else:
-        download(url, out)
-    print('жүктелді:', os.path.getsize(out) // 1048576, 'МБ')
+        try:
+            download(url, out)
+        except Exception:
+            sys.exit(DRIVE_HELP)
+        if not is_video(out):
+            sys.exit(DRIVE_HELP)
+    print('жүктелді:', round(os.path.getsize(out) / 1048576, 1), 'МБ')
     return out
 
 
